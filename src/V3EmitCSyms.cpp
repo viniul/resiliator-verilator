@@ -254,6 +254,12 @@ class EmitCSyms final : EmitCBaseVisitorConst {
     }
 
     void buildVpiHierarchy() {
+        // Campaign reports need module scopes even when they have no public signals.
+        if (!v3Global.opt.resiliator().empty()) {
+            for (const auto& scope : m_vpiScopeCandidates) {
+                if (scope.second.m_type == "SCOPE_MODULE") m_scopeNames.emplace(scope);
+            }
+        }
         for (ScopeNames::const_iterator it = m_scopeNames.begin(); it != m_scopeNames.end();
              ++it) {
 
