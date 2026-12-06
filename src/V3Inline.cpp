@@ -461,7 +461,8 @@ bool inlinePort(AstVar* nodep) {
 
 // Connect the given port 'nodep' (being inlined into 'modp') to the given
 // expression (from the Cell Pin)
-void connectPort(AstNodeModule* modp, AstVar* nodep, AstNodeExpr* pinExprp) {
+void connectPort(AstNodeModule* modp, const AstCell* cellp, AstVar* nodep,
+                 AstNodeExpr* pinExprp) {
     UINFO(6, "Connecting " << pinExprp);
     UINFO(6, "        to " << nodep);
 
@@ -504,6 +505,11 @@ void connectPort(AstNodeModule* modp, AstVar* nodep, AstNodeExpr* pinExprp) {
             modp->addStmtsp(
                 new AstAssignAlias{flp, portRef(VAccess::WRITE), pinRef(VAccess::READ)});
         }
+        // Resiliator: an output port is driven inside the cell, so name the merged
+        // variable after the port it holds (composing with any alias the port has)
+        if (nodep->direction() == VDirection::OUTPUT && !pinRefp->varp()->hasResiliatorAlias())
+            pinRefp->varp()->resiliatorAlias(
+                pinRefp->varp()->name(), cellp->name() + "__DOT__" + nodep->resiliatorName());
         // They will become the same variable, so propagate file-line and variable attributes
         pinRefp->varp()->fileline()->modifyStateInherit(flp);
         flp->modifyStateInherit(pinRefp->varp()->fileline());
@@ -576,7 +582,7 @@ void inlineCell(AstNodeModule* modp, AstCell* cellp, bool last) {
         AstNodeExpr* const pinExprp = VN_AS(pinp->exprp(), NodeExpr);
 
         // Connect up the port
-        connectPort(modp, newModVarp, pinExprp);
+        connectPort(modp, cellp, newModVarp, pinExprp);
     }
 
     // Cleanup var names, etc, to not conflict, relink replaced variables

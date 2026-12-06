@@ -28,10 +28,15 @@ namespace Resiliator {
         V3OutCFile* h;   // resiliator_flops.h
         V3OutCFile* cpp; // resiliator_flops.cpp
         V3OutCFile* map; // resiliator_log_map.cpp
+        V3OutCFile* names; // resiliator_flop_names.cpp
     };
 
+    static std::string rtlBitSuffix(AstNodeDType* dtypep, int bit);
     void emitFFRecurse(const AstVar* varp, const std::string& curStr,
+                      const std::string& rtlName,
                       AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps);
+    void emitFlopName(const std::string& rtlName, AstNodeDType* dtypep, int bit,
+                      FlopOfps& ofps);
     void emitFlops();
 
     struct NamesAndDiffOfps {

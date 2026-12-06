@@ -368,15 +368,61 @@ void log_write_impl(uint32_t *addr)
     delete ofp;
 }
 
+// RTL index of the element at position `pos`, counted from the LSB end of `range`.
+static int rtlIndex(const VNumRange& range, int pos)
+{
+    if (!range.ranged()) return pos;
+    return range.ascending() ? range.right() - pos : range.right() + pos;
+}
+
+// Name, relative to a variable of packed type `dtypep`, of the bit `bit` places
+// above its LSB: "[5]" for logic [11:4], "[2][7]" for logic [3:0][7:0],
+// ".kind[0]" for a packed struct, "" for a scalar.
+std::string Resiliator::rtlBitSuffix(AstNodeDType* dtypep, int bit)
+{
+    dtypep = dtypep->skipRefp();
+    if (const AstEnumDType* const edtypep = VN_CAST(dtypep, EnumDType))
+        return rtlBitSuffix(edtypep->subDTypep(), bit);
+    if (const AstPackArrayDType* const adtypep = VN_CAST(dtypep, PackArrayDType)) {
+        const int elemWidth = adtypep->subDTypep()->width();
+        return "[" + cvtToStr(rtlIndex(adtypep->declRange(), bit / elemWidth)) + "]"
+               + rtlBitSuffix(adtypep->subDTypep(), bit % elemWidth);
+    }
+    if (const AstStructDType* const sdtypep = VN_CAST(dtypep, StructDType)) {
+        for (const AstMemberDType* itemp = sdtypep->membersp(); itemp;
+             itemp = VN_AS(itemp->nextp(), MemberDType)) {
+            if (bit >= itemp->lsb() && bit < itemp->lsb() + itemp->width())
+                return "." + itemp->prettyName()
+                       + rtlBitSuffix(itemp->subDTypep(), bit - itemp->lsb());
+        }
+    }
+    // Packed unions overlap their members, so name the bit of the whole union.
+    if (const AstBasicDType* const basicp = VN_CAST(dtypep, BasicDType)) {
+        if (!basicp->isRanged() && dtypep->width() == 1) return "";
+        return "[" + cvtToStr(rtlIndex(basicp->declRange(), bit)) + "]";
+    }
+    return "[" + cvtToStr(bit) + "]";
+}
+
+void Resiliator::emitFlopName(const std::string& rtlName, AstNodeDType* dtypep, int bit,
+                              FlopOfps& ofps)
+{
+    ofps.names->puts("R\"(");
+    ofps.names->putsNoTracking(protectRawStr(rtlName + rtlBitSuffix(dtypep, bit)));
+    ofps.names->puts(")\",\n");
+}
+
 void Resiliator::emitFFRecurse(
-    const AstVar* varp, const std::string& curStr,
+    const AstVar* varp, const std::string& curStr, const std::string& rtlName,
     AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps)
 {
     dtypep = dtypep->skipRefp();
     AstBasicDType* const basicp = dtypep->basicp();
     if (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
+        // Verilator stores unpacked elements from the low index up
         for (int i = 0; i < adtypep->elementsConst(); ++i) {
             emitFFRecurse(varp, curStr + "[" + cvtToStr(i) + "]",
+                          rtlName + "[" + cvtToStr(adtypep->lo() + i) + "]",
                                        adtypep->subDTypep(), numFlops, ofps);
         }
     } else if (VN_IS(dtypep, NodeUOrStructDType) && !VN_AS(dtypep, NodeUOrStructDType)->packed()) {
@@ -384,6 +430,7 @@ void Resiliator::emitFFRecurse(
         for (const AstMemberDType* itemp = sdtypep->membersp(); itemp;
              itemp = VN_AS(itemp->nextp(), MemberDType)) {
             emitFFRecurse(varp, curStr + "." + itemp->nameProtect(),
+                          rtlName + "." + itemp->prettyName(),
                                        itemp->dtypep(), numFlops, ofps);
         }
     } else if (basicp &&
@@ -405,6 +452,7 @@ void Resiliator::emitFFRecurse(
                 ofps.cpp->puts("FlipFlop(&" + curStr);
                 ofps.cpp->puts("[" + cvtToStr(word) + "]");
                 ofps.cpp->puts("," + cvtToStr(bit) + "),\n");
+                emitFlopName(rtlName, dtypep, word * 32 + bit, ofps);
                 if (bit < 31) {
                     ++bit;
                 } else {
@@ -426,6 +474,7 @@ void Resiliator::emitFFRecurse(
                 ofps.cpp->puts("/* " + cvtToStr(numFlops + i) + " */ ");
                 ofps.cpp->puts("FlipFlop(&" + curStr);
                 ofps.cpp->puts("," + cvtToStr(i) + "),\n");
+                emitFlopName(rtlName, dtypep, i, ofps);
             }
             ofps.map->puts("g_log_map[&" + curStr + "] = {");
             ofps.map->puts(cvtToStr(numFlops) + ", " + cvtToStr(numBits) + "};\n");
@@ -462,6 +511,15 @@ void Resiliator::emitFlops()
     cfilep->support(true);
     v3Global.rootp()->addFilesp(cfilep);
 
+    // Create and register resiliator_flop_names.cpp
+    filename = v3Global.opt.makeDir() + "/resiliator_flop_names.cpp";
+    ofps.names = new V3OutCFile(filename);
+
+    cfilep = new AstCFile(v3Global.rootp()->fileline(), filename);
+    cfilep->source(true);
+    cfilep->support(true);
+    v3Global.rootp()->addFilesp(cfilep);
+
     ofps.h->putsHeader();
     ofps.h->putsGuard();
 
@@ -484,6 +542,9 @@ class FlipFlop {
     }
 };
 
+// RTL name of each flip-flop's bit, indexed by flip-flop ID
+extern const char* const g_flop_rtl_names[];
+
 std::vector<FlipFlop> get_flops()" + EmitCUtil::symClassName() + " *s);\n");
 
     ofps.cpp->putsHeader();
@@ -491,6 +552,10 @@ std::vector<FlipFlop> get_flops()" + EmitCUtil::symClassName() + " *s);\n");
     ofps.cpp->puts("std::vector<FlipFlop> get_flops(" + EmitCUtil::symClassName() + " *s)\n");
     ofps.cpp->puts("{\n");
     ofps.cpp->puts("std::vector<FlipFlop> flops = {\n");
+
+    ofps.names->putsHeader();
+    ofps.names->puts("\n#include \"resiliator_flops.h\"\n\n");
+    ofps.names->puts("const char* const g_flop_rtl_names[] = {\n");
 
     ofps.map->puts("#include \"resiliator_log.h\"\n\n");
     ofps.map->puts("std::unordered_map<void *, TargetInfo> g_log_map;\n\n");
@@ -509,7 +574,14 @@ std::vector<FlipFlop> get_flops()" + EmitCUtil::symClassName() + " *s);\n");
                 "s->" + VIdProtect::protectIf(scopep->nameDotless(),
                 scopep->protect()) + "." + varp->nameProtect();
 
-            emitFFRecurse(varp, varNameProtect, varp->dtypep(), numFlops, ofps);
+            // Hierarchical name as in resiliator_names.cpp, but naming a merged
+            // output port after the port that holds the register
+            std::string varNamePretty;
+            if (scopep->prettyName() != "TOP") varNamePretty = scopep->prettyName() + ".";
+            varNamePretty += AstNode::prettyName(varp->resiliatorName());
+
+            emitFFRecurse(varp, varNameProtect, varNamePretty, varp->dtypep(), numFlops,
+                          ofps);
         });
     });
 
@@ -521,9 +593,12 @@ std::vector<FlipFlop> get_flops()" + EmitCUtil::symClassName() + " *s);\n");
 
     ofps.map->puts("}\n");
 
+    ofps.names->puts("nullptr};\n");
+
     delete ofps.h;
     delete ofps.cpp;
     delete ofps.map;
+    delete ofps.names;
 }
 
 // Protect a string that is going to be put into R"(...)"
