@@ -253,6 +253,9 @@ class InlineRelinkVisitor final : public VNVisitor {
     AstNodeModule* const m_modp;  // The module we are inlining into
     const AstCell* const m_cellp;  // The cell being inlined
     size_t m_nPlaceholders = 0;  // Unique identifier sequence number for placeholder variables
+    const bool m_resiliator = !v3Global.opt.resiliator().empty();
+    // Resiliator: names of the inlined port variables, before they are renamed
+    std::unordered_map<const AstVar*, std::string> m_portNames;
 
     // VISITORS
     void visit(AstCellInline* nodep) override {
@@ -324,6 +327,20 @@ class InlineRelinkVisitor final : public VNVisitor {
         // If the target port is being inlined, replace reference with the
         // connected expression (always a Const of a VarRef).
         AstNode* const pinExpr = nodep->varp()->user2p();
+
+        // Resiliator: keep the name of a written signal as the module writing it sees
+        // it. The reference moves up into the parent, so the name gains the cell.
+        if (m_resiliator && nodep->access().isWriteOrRW()) {
+            if (!nodep->resiliatorName().empty()) {
+                nodep->resiliatorName(m_cellp->name() + "__DOT__" + nodep->resiliatorName());
+            } else if (VN_IS(pinExpr, VarRef)) {
+                // The write moves to the variable connected to the port
+                const auto it = m_portNames.find(nodep->varp());
+                UASSERT_OBJ(it != m_portNames.end(), nodep, "Inlined port not recorded");
+                nodep->resiliatorName(m_cellp->name() + "__DOT__" + it->second);
+            }
+        }
+
         if (!pinExpr) return;
 
         // If it's a constant, inline it
@@ -416,6 +433,12 @@ public:
     InlineRelinkVisitor(AstNodeModule* cloneModp, AstNodeModule* oldModp, AstCell* cellp)
         : m_modp{oldModp}
         , m_cellp{cellp} {
+        if (m_resiliator) {
+            for (AstNode* stmtp = cloneModp->stmtsp(); stmtp; stmtp = stmtp->nextp()) {
+                const AstVar* const varp = VN_CAST(stmtp, Var);
+                if (varp && VN_IS(varp->user2p(), VarRef)) m_portNames[varp] = varp->name();
+            }
+        }
         iterate(cloneModp);
     }
     ~InlineRelinkVisitor() override = default;
@@ -460,11 +483,8 @@ bool inlinePort(AstVar* nodep) {
 }
 
 // Connect the given port 'nodep' (being inlined into 'modp') to the given
-// expression (from the Cell Pin). 'drivenVarps' holds the variables written
-// inside the cell, for Resiliator naming.
-void connectPort(AstNodeModule* modp, const AstCell* cellp, AstVar* nodep,
-                 AstNodeExpr* pinExprp,
-                 const std::unordered_set<const AstVar*>& drivenVarps) {
+// expression (from the Cell Pin)
+void connectPort(AstNodeModule* modp, AstVar* nodep, AstNodeExpr* pinExprp) {
     UINFO(6, "Connecting " << pinExprp);
     UINFO(6, "        to " << nodep);
 
@@ -507,13 +527,6 @@ void connectPort(AstNodeModule* modp, const AstCell* cellp, AstVar* nodep,
             modp->addStmtsp(
                 new AstAssignAlias{flp, portRef(VAccess::WRITE), pinRef(VAccess::READ)});
         }
-        // Resiliator: if the cell drives this output port, the merged variable holds
-        // the port's value, so name it after the port (composing with any alias the
-        // port has). An output the cell never drives is just the parent's net.
-        if (nodep->direction() == VDirection::OUTPUT && drivenVarps.count(nodep)
-            && !pinRefp->varp()->hasResiliatorAlias())
-            pinRefp->varp()->resiliatorAlias(
-                pinRefp->varp()->name(), cellp->name() + "__DOT__" + nodep->resiliatorName());
         // They will become the same variable, so propagate file-line and variable attributes
         pinRefp->varp()->fileline()->modifyStateInherit(flp);
         flp->modifyStateInherit(pinRefp->varp()->fileline());
@@ -567,16 +580,6 @@ void inlineCell(AstNodeModule* modp, AstCell* cellp, bool last) {
     modp->addInlinesp(new AstCellInline{cellp->fileline(), cellp->name(),
                                         cellp->modp()->origName(), cellp->modp()->timeunit()});
 
-    // Resiliator: variables written inside the cell. Cells below it were inlined
-    // first, and their writes to ports now write the variables they connect to;
-    // output pins of cells that stay are WRITE references.
-    std::unordered_set<const AstVar*> drivenVarps;
-    if (!v3Global.opt.resiliator().empty()) {
-        inlinedp->foreach([&](const AstVarRef* refp) {
-            if (refp->access().isWriteOrRW()) drivenVarps.insert(refp->varp());
-        });
-    }
-
     // Connect the pins on the instance
     for (AstPin* pinp = cellp->pinsp(); pinp; pinp = VN_AS(pinp->nextp(), Pin)) {
         if (!pinp->exprp()) continue;
@@ -596,7 +599,7 @@ void inlineCell(AstNodeModule* modp, AstCell* cellp, bool last) {
         AstNodeExpr* const pinExprp = VN_AS(pinp->exprp(), NodeExpr);
 
         // Connect up the port
-        connectPort(modp, cellp, newModVarp, pinExprp, drivenVarps);
+        connectPort(modp, newModVarp, pinExprp);
     }
 
     // Cleanup var names, etc, to not conflict, relink replaced variables

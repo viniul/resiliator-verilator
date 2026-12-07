@@ -33,9 +33,10 @@ namespace Resiliator {
 
     static std::string rtlBitSuffix(AstNodeDType* dtypep, int bit);
     void emitFFRecurse(const AstVar* varp, const std::string& curStr,
-                      const std::string& rtlName,
+                      const std::string& scopeName, const std::string& elemName,
                       AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps);
-    void emitFlopName(const std::string& rtlName, AstNodeDType* dtypep, int bit,
+    void emitFlopName(const std::string& scopeName, const AstVar* varp,
+                      const std::string& elemName, AstNodeDType* dtypep, int bit,
                       FlopOfps& ofps);
     void emitFlops();
 

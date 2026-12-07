@@ -5869,6 +5869,9 @@ public:
 // === AstNodeVarRef ===
 class AstVarRef final : public AstNodeVarRef {
     // A reference to a variable (lvalue or rvalue)
+    // Resiliator: for a write, the name of the written signal in the module that
+    // contains this reference, if inlining merged it into another variable
+    string m_resiliatorName;
 public:
     // This form only allowed post-link because output/wire compression may
     // lead to deletion of AstVar's
@@ -5882,6 +5885,8 @@ public:
     void isNbaTarget(bool isTarget);
     bool isResiliatorTarget();
     void isResiliatorTarget(bool isTarget);
+    const string& resiliatorName() const { return m_resiliatorName; }
+    void resiliatorName(const string& name) { m_resiliatorName = name; }
     inline string name() const override;  // * = Var name
     void dump(std::ostream& str) const override;
     void dumpJson(std::ostream& str) const override;

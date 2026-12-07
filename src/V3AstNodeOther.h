@@ -1953,10 +1953,15 @@ class AstVar final : public AstNode {
 private:
     bool m_isNbaTarget = false;
     bool m_isResiliatorTarget = false;
-    // Resiliator: when an inlined child's output port was merged into this variable,
-    // the name this variable had then, and the port's name relative to that point
-    string m_resiliatorAliasOf;
-    string m_resiliatorAlias;
+    // Resiliator: each non-blocking write to this variable: the bits written (width < 0
+    // means all), and the name of the signal written in the module that writes it,
+    // relative to this variable's module ("" if that is this variable)
+    struct ResiliatorWrite final {
+        int lsb;
+        int width;
+        string name;
+    };
+    std::vector<ResiliatorWrite> m_resiliatorWrites;
     
 public:
     AstVar(FileLine* fl, VVarType type, const string& name, VFlagChildDType, AstNodeDType* dtp)
@@ -2088,21 +2093,9 @@ public:
     bool isNbaTarget() const { return m_isNbaTarget; }
     void isResiliatorTarget(bool flag) { m_isResiliatorTarget = flag; }
     bool isResiliatorTarget() const { return m_isResiliatorTarget; }
-    void resiliatorAlias(const string& aliasOf, const string& alias) {
-        m_resiliatorAliasOf = aliasOf;
-        m_resiliatorAlias = alias;
-    }
-    bool hasResiliatorAlias() const { return !m_resiliatorAlias.empty(); }
-    // Name of the RTL signal this variable holds. Inlining only prepends to names,
-    // so the recorded name is still a suffix of the current one.
-    string resiliatorName() const {
-        const string& n = name();
-        if (m_resiliatorAlias.empty() || n.size() < m_resiliatorAliasOf.size()
-            || n.compare(n.size() - m_resiliatorAliasOf.size(), string::npos,
-                         m_resiliatorAliasOf) != 0)
-            return n;
-        return n.substr(0, n.size() - m_resiliatorAliasOf.size()) + m_resiliatorAlias;
-    }
+    void addResiliatorWrite(int lsb, int width, const string& name);
+    // Name, relative to this variable's module, of the signal whose register holds 'bit'
+    string resiliatorName(int bit) const;
     void gotNansiType(bool flag) { m_gotNansiType = flag; }
     bool gotNansiType() { return m_gotNansiType; }
     void hasStrengthAssignment(bool flag) { m_hasStrengthAssignment = flag; }

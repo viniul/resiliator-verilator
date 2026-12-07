@@ -582,6 +582,25 @@ class DelayedVisitor final : public VNVisitor {
         return new AstVarRef{flp, tp, VAccess::READ};
     }
 
+    // Resiliator: record which bits of the variable this NBA writes, and the name of
+    // the signal it assigns in the module containing the NBA
+    static void recordResiliatorWrite(AstAssignDly* nbap, AstVarScope* vscp) {
+        int lsb = 0;
+        int width = -1;  // All bits, unless the target is a constant part select
+        if (const AstSel* const selp = VN_CAST(nbap->lhsp(), Sel)) {
+            if (const AstConst* const lsbp = VN_CAST(selp->lsbp(), Const)) {
+                lsb = lsbp->toSInt();
+                width = selp->widthConst();
+            }
+        }
+        const AstVarRef* refp = nullptr;
+        nbap->lhsp()->foreach([&](const AstVarRef* nodep) {
+            if (!refp && nodep->varScopep() == vscp && nodep->access().isWriteOrRW())
+                refp = nodep;
+        });
+        vscp->varp()->addResiliatorWrite(lsb, width, refp ? refp->resiliatorName() : "");
+    }
+
     // Scheme::ShadowVar
     void prepareSchemeShadowVar(AstVarScope* vscp, VarScopeInfo& vscpInfo) {
         UASSERT_OBJ(vscpInfo.m_scheme == Scheme::ShadowVar, vscp, "Inconsistent NBA scheme");
@@ -1056,6 +1075,7 @@ class DelayedVisitor final : public VNVisitor {
                 if (vscp->prettyName().compare(0, resiliator_opt.length(), resiliator_opt) == 0) {
                     vscp->varp()->isResiliatorTarget(true);
                     potentialResiliatorTargets.insert(vscp->varp()->name());
+                    recordResiliatorWrite(nbap, vscp);
                 }
             }
             VarScopeInfo& vscpInfo = m_vscpInfo(vscp);

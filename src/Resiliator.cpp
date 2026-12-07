@@ -35,6 +35,31 @@ void AstVarRef::isResiliatorTarget(bool isTarget)
     this->varp()->isResiliatorTarget(isTarget);
 }
 
+void AstVar::addResiliatorWrite(int lsb, int width, const string& name)
+{
+    for (const ResiliatorWrite& write : m_resiliatorWrites) {
+        if (write.lsb == lsb && write.width == width && write.name == name) return;
+    }
+    m_resiliatorWrites.push_back({lsb, width, name});
+}
+
+string AstVar::resiliatorName(int bit) const
+{
+    // The signal written to this bit. If writes under different names reach it,
+    // the variable is the only name they share.
+    string found;
+    for (const ResiliatorWrite& write : m_resiliatorWrites) {
+        if (write.width >= 0 && (bit < write.lsb || bit >= write.lsb + write.width)) continue;
+        const string writeName = write.name.empty() ? name() : write.name;
+        if (found.empty()) {
+            found = writeName;
+        } else if (found != writeName) {
+            return name();
+        }
+    }
+    return found.empty() ? name() : found;
+}
+
 AstNodeBiop* Resiliator::isIndexing(AstNode* nodep)
 {
     if (AstNodeSel* selp = VN_CAST(nodep, NodeSel))
@@ -404,33 +429,36 @@ std::string Resiliator::rtlBitSuffix(AstNodeDType* dtypep, int bit)
     return "[" + cvtToStr(bit) + "]";
 }
 
-void Resiliator::emitFlopName(const std::string& rtlName, AstNodeDType* dtypep, int bit,
+void Resiliator::emitFlopName(const std::string& scopeName, const AstVar* varp,
+                              const std::string& elemName, AstNodeDType* dtypep, int bit,
                               FlopOfps& ofps)
 {
+    const std::string name = scopeName + AstNode::prettyName(varp->resiliatorName(bit))
+                             + elemName + rtlBitSuffix(dtypep, bit);
     ofps.names->puts("R\"(");
-    ofps.names->putsNoTracking(protectRawStr(rtlName + rtlBitSuffix(dtypep, bit)));
+    ofps.names->putsNoTracking(protectRawStr(name));
     ofps.names->puts(")\",\n");
 }
 
 void Resiliator::emitFFRecurse(
-    const AstVar* varp, const std::string& curStr, const std::string& rtlName,
-    AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps)
+    const AstVar* varp, const std::string& curStr, const std::string& scopeName,
+    const std::string& elemName, AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps)
 {
     dtypep = dtypep->skipRefp();
     AstBasicDType* const basicp = dtypep->basicp();
     if (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
         // Verilator stores unpacked elements from the low index up
         for (int i = 0; i < adtypep->elementsConst(); ++i) {
-            emitFFRecurse(varp, curStr + "[" + cvtToStr(i) + "]",
-                          rtlName + "[" + cvtToStr(adtypep->lo() + i) + "]",
+            emitFFRecurse(varp, curStr + "[" + cvtToStr(i) + "]", scopeName,
+                          elemName + "[" + cvtToStr(adtypep->lo() + i) + "]",
                                        adtypep->subDTypep(), numFlops, ofps);
         }
     } else if (VN_IS(dtypep, NodeUOrStructDType) && !VN_AS(dtypep, NodeUOrStructDType)->packed()) {
         const auto* const sdtypep = VN_AS(dtypep, NodeUOrStructDType);
         for (const AstMemberDType* itemp = sdtypep->membersp(); itemp;
              itemp = VN_AS(itemp->nextp(), MemberDType)) {
-            emitFFRecurse(varp, curStr + "." + itemp->nameProtect(),
-                          rtlName + "." + itemp->prettyName(),
+            emitFFRecurse(varp, curStr + "." + itemp->nameProtect(), scopeName,
+                          elemName + "." + itemp->prettyName(),
                                        itemp->dtypep(), numFlops, ofps);
         }
     } else if (basicp &&
@@ -452,7 +480,7 @@ void Resiliator::emitFFRecurse(
                 ofps.cpp->puts("FlipFlop(&" + curStr);
                 ofps.cpp->puts("[" + cvtToStr(word) + "]");
                 ofps.cpp->puts("," + cvtToStr(bit) + "),\n");
-                emitFlopName(rtlName, dtypep, word * 32 + bit, ofps);
+                emitFlopName(scopeName, varp, elemName, dtypep, word * 32 + bit, ofps);
                 if (bit < 31) {
                     ++bit;
                 } else {
@@ -474,7 +502,7 @@ void Resiliator::emitFFRecurse(
                 ofps.cpp->puts("/* " + cvtToStr(numFlops + i) + " */ ");
                 ofps.cpp->puts("FlipFlop(&" + curStr);
                 ofps.cpp->puts("," + cvtToStr(i) + "),\n");
-                emitFlopName(rtlName, dtypep, i, ofps);
+                emitFlopName(scopeName, varp, elemName, dtypep, i, ofps);
             }
             ofps.map->puts("g_log_map[&" + curStr + "] = {");
             ofps.map->puts(cvtToStr(numFlops) + ", " + cvtToStr(numBits) + "};\n");
@@ -574,13 +602,12 @@ std::vector<FlipFlop> get_flops()" + EmitCUtil::symClassName() + " *s);\n");
                 "s->" + VIdProtect::protectIf(scopep->nameDotless(),
                 scopep->protect()) + "." + varp->nameProtect();
 
-            // Hierarchical name as in resiliator_names.cpp, but naming a merged
-            // output port after the port that holds the register
-            std::string varNamePretty;
-            if (scopep->prettyName() != "TOP") varNamePretty = scopep->prettyName() + ".";
-            varNamePretty += AstNode::prettyName(varp->resiliatorName());
+            // Hierarchical names as in resiliator_names.cpp, but each bit is named
+            // after the signal that the module writing it assigns
+            std::string scopeName;
+            if (scopep->prettyName() != "TOP") scopeName = scopep->prettyName() + ".";
 
-            emitFFRecurse(varp, varNameProtect, varNamePretty, varp->dtypep(), numFlops,
+            emitFFRecurse(varp, varNameProtect, scopeName, "", varp->dtypep(), numFlops,
                           ofps);
         });
     });
