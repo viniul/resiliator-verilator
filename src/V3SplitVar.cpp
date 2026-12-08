@@ -114,6 +114,8 @@
 
 #include "V3SplitVar.h"
 
+#include "Resiliator.h"
+
 #include "V3AstUserAllocator.h"
 #include "V3Stats.h"
 #include "V3UniqueNames.h"
@@ -688,6 +690,11 @@ class SplitUnpackedVarVisitor final : public VNVisitor, public SplitVarImpl {
                     = varp->name() + AstNode::encodeName('(' + cvtToStr(i + dtypep->lo()) + ')');
                 AstVar* const newp = newVar(varp->fileline(), VVarType::VAR, name, subTypep);
                 newp->propagateAttrFrom(varp);
+                // Resiliator: the RTL names the element var[idx]
+                if (!v3Global.opt.resiliator().empty()) {
+                    newp->resiliatorSplitFrom(
+                        varp, "__BRA__" + AstNode::encodeNumber(i + dtypep->lo()) + "__KET__");
+                }
                 // If varp is an IO, varp will remain and will be traced.
                 newp->trace(!varp->isIO() && varp->isTrace());
                 newp->funcLocal(varp->isFuncLocal() || varp->isFuncReturn());
@@ -1088,6 +1095,16 @@ class SplitPackedVarVisitor final : public VNVisitor, public SplitVarImpl {
                 varp->fileline(), VNumRange{newvar.msb(), newvar.lsb(), basicp->ascending()}});
             newvar.varp(new AstVar{varp->fileline(), VVarType::VAR, name, dtypep});
             newvar.varp()->propagateAttrFrom(varp);
+            if (!v3Global.opt.resiliator().empty()) {
+                // Name the bits as in the original variable, which may be a packed array
+                std::vector<std::string> suffixes;
+                for (int bit = 0; bit < newvar.bitwidth(); ++bit) {
+                    suffixes.push_back(Resiliator::rtlBitSuffix(
+                        varp->dtypep(), newvar.lsb() - basicp->lo() + bit));
+                }
+                newvar.varp()->resiliatorSplitSuffixes(suffixes);
+                newvar.varp()->resiliatorSplitFrom(varp, "");
+            }
             newvar.varp()->funcLocal(varp->isFuncLocal() || varp->isFuncReturn());
             // Enable this line to trace split variable directly:
             // newvar.varp()->trace(varp->isTrace());

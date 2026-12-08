@@ -4064,6 +4064,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
                                    << nodep->warnContextPrimary()
                                    << okSymp->cellErrorScopes(nodep));
                 } else {
+                    // Resiliator: the name of the signal written, before aliasing
+                    const AstVarScope* const origVscp = vscp;
                     while (vscp->user2p()) {  // If V3Inline aliased it, pick up the new signal
                         UINFO(7, indent() << "Resolved pre-alias " << vscp);  // Also prints taskp
                         vscp = VN_AS(vscp->user2p(), VarScope);
@@ -4076,6 +4078,10 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     UINFO(7, indent() << "Resolved " << nodep);  // Also prints taskp
                     AstVarRef* const newvscp
                         = new AstVarRef{nodep->fileline(), vscp, nodep->access()};
+                    if (!v3Global.opt.resiliator().empty() && origVscp != vscp
+                        && origVscp->scopep() == vscp->scopep()) {
+                        newvscp->resiliatorName(origVscp->varp()->name());
+                    }
                     nodep->replaceWith(newvscp);
                     VL_DO_DANGLING(pushDeletep(nodep), nodep);
                     UINFO(9, indent() << "new " << newvscp);  // Also prints taskp

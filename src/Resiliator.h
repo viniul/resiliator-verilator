@@ -31,13 +31,22 @@ namespace Resiliator {
         V3OutCFile* names; // resiliator_flop_names.cpp
     };
 
-    static std::string rtlBitSuffix(AstNodeDType* dtypep, int bit);
+    std::string rtlBitSuffix(AstNodeDType* dtypep, int bit);
     void emitFFRecurse(const AstVar* varp, const std::string& curStr,
-                      const std::string& scopeName, const std::string& elemName,
-                      AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps);
-    void emitFlopName(const std::string& scopeName, const AstVar* varp,
-                      const std::string& elemName, AstNodeDType* dtypep, int bit,
-                      FlopOfps& ofps);
+                      AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps,
+                      const std::vector<std::string>& names, size_t& nameIdx);
+
+    // Record on vscp's variable the bits that 'assignp' writes, and the name of the
+    // signal it assigns in the module containing it
+    void recordWrite(const AstNodeAssign* assignp, AstVarScope* vscp);
+    // RTL names of each flip-flop of 'vscp', in flip-flop order. Several registers
+    // held by one flip-flop are joined with " = ".
+    std::vector<std::string> flopNames(const AstVar* varp, const AstScope* scopep);
+    // V3Gate replaces register 'fromp', written by 'logicp', with 'top', so 'top'
+    // now also holds the register 'fromp' named
+    void merged(AstVarScope* fromp, const AstNode* logicp, AstVarScope* top);
+    // Whether --resiliator selects the register 'vscp', which 'assignp' writes
+    bool selected(const AstNodeAssign* assignp, const AstVarScope* vscp);
     void emitFlops();
 
     struct NamesAndDiffOfps {

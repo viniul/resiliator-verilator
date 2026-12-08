@@ -25,6 +25,8 @@
 
 #include "V3Gate.h"
 
+#include "Resiliator.h"
+
 #include "V3AstUserAllocator.h"
 #include "V3Const.h"
 #include "V3DupFinder.h"
@@ -1048,6 +1050,11 @@ class GateDedupe final {
                 });
             }
             edgep->relinkFromp(dupVVtxp);
+        }
+
+        // Resiliator: the duplicate's flip-flops now hold this register too
+        if (!v3Global.opt.resiliator().empty()) {
+            Resiliator::merged(vVtxp->varScp(), lVtxp->nodep(), dupVVtxp->varScp());
         }
 
         // Remove inputs links

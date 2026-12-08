@@ -3,6 +3,8 @@
 #include "Resiliator.h"
 #include "V3EmitCBase.h"
 
+#include <algorithm>
+
 std::atomic<int> Resiliator::maxEmittedTargets{0};
 int Resiliator::numFlops = 0;
 std::unordered_set<std::string> emittedTargets;
@@ -35,29 +37,293 @@ void AstVarRef::isResiliatorTarget(bool isTarget)
     this->varp()->isResiliatorTarget(isTarget);
 }
 
-void AstVar::addResiliatorWrite(int lsb, int width, const string& name)
+void AstVar::addResiliatorWrite(const std::vector<bool>& flops, const string& name)
 {
-    for (const ResiliatorWrite& write : m_resiliatorWrites) {
-        if (write.lsb == lsb && write.width == width && write.name == name) return;
+    for (const ResiliatorWrite& other : m_resiliatorWrites) {
+        if (other.flops == flops && other.name == name) return;
     }
-    m_resiliatorWrites.push_back({lsb, width, name});
+    m_resiliatorWrites.push_back({flops, name});
 }
 
-string AstVar::resiliatorName(int bit) const
+const std::vector<std::vector<string>>& AstVar::resiliatorMerged(const AstScope* scopep) const
 {
-    // The signal written to this bit. If writes under different names reach it,
-    // the variable is the only name they share.
-    string found;
+    static const std::vector<std::vector<string>> s_none;
+    const auto it = m_resiliatorMerged.find(scopep);
+    return it == m_resiliatorMerged.end() ? s_none : it->second;
+}
+
+string AstVar::resiliatorRtlName() const
+{
+    return name().substr(0, name().size() - m_resiliatorTailLen) + m_resiliatorTail;
+}
+
+std::vector<string> AstVar::resiliatorNames(size_t flop) const
+{
+    std::vector<string> names;
     for (const ResiliatorWrite& write : m_resiliatorWrites) {
-        if (write.width >= 0 && (bit < write.lsb || bit >= write.lsb + write.width)) continue;
-        const string writeName = write.name.empty() ? name() : write.name;
-        if (found.empty()) {
-            found = writeName;
-        } else if (found != writeName) {
-            return name();
+        if (!write.flops.empty() && !write.flops.at(flop)) continue;
+        const string name = write.name.empty() ? resiliatorRtlName() : write.name;
+        if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+    }
+    if (names.empty()) names.push_back(resiliatorRtlName());
+    return names;
+}
+
+// Types emitFFRecurse does not turn into flip-flops
+static bool isNotFlops(const AstBasicDType* basicp)
+{
+    return basicp->keyword() == VBasicDTypeKwd::STRING || basicp->isForkSync()
+           || basicp->isProcessRef() || basicp->isDelayScheduler()
+           || basicp->isTriggerScheduler() || basicp->isDynamicTriggerScheduler()
+           || basicp->isRandomGenerator() || basicp->isStdRandomGenerator();
+}
+
+// Number of flip-flops emitFFRecurse emits for a value of type 'dtypep'
+static int flopCount(AstNodeDType* dtypep)
+{
+    dtypep = dtypep->skipRefp();
+    if (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType))
+        return adtypep->elementsConst() * flopCount(adtypep->subDTypep());
+    if (const AstNodeUOrStructDType* const sdtypep = VN_CAST(dtypep, NodeUOrStructDType)) {
+        if (!sdtypep->packed()) {
+            int count = 0;
+            for (AstMemberDType* itemp = sdtypep->membersp(); itemp;
+                 itemp = VN_AS(itemp->nextp(), MemberDType))
+                count += flopCount(itemp->dtypep());
+            return count;
         }
     }
-    return found.empty() ? name() : found;
+    const AstBasicDType* const basicp = dtypep->basicp();
+    return basicp && !isNotFlops(basicp) ? dtypep->widthMin() : 0;
+}
+
+// The values below 'size' (any if 0) that expression 'nodep' can take, or false if it
+// does not know them. Never leaves a possible value out.
+static bool values(const AstNodeExpr* nodep, uint64_t size, std::vector<uint64_t>& out)
+{
+    constexpr size_t maxValues = 4096;
+    const int width = nodep->width();
+    // Exact arithmetic on values below 2^31 cannot overflow 64 bits; above 64 bits wide
+    // only such values are used, so nothing can wrap
+    const auto small = [](uint64_t v) { return v < (uint64_t{1} << 31); };
+    const auto fit = [&](uint64_t v) { return width < 64 ? v & ((uint64_t{1} << width) - 1) : v; };
+    std::function<bool(uint64_t, uint64_t, uint64_t&)> op;
+    if (VN_IS(nodep, Add)) {
+        op = [](uint64_t l, uint64_t r, uint64_t& v) { return v = l + r, true; };
+    } else if (VN_IS(nodep, Sub)) {
+        op = [&](uint64_t l, uint64_t r, uint64_t& v) { return v = l - r, width <= 64 || l >= r; };
+    } else if (VN_IS(nodep, Mul)) {
+        op = [](uint64_t l, uint64_t r, uint64_t& v) { return v = l * r, true; };
+    } else if (VN_IS(nodep, And)) {
+        op = [](uint64_t l, uint64_t r, uint64_t& v) { return v = l & r, true; };
+    } else if (VN_IS(nodep, Or)) {
+        op = [](uint64_t l, uint64_t r, uint64_t& v) { return v = l | r, true; };
+    } else if (VN_IS(nodep, Xor)) {
+        op = [](uint64_t l, uint64_t r, uint64_t& v) { return v = l ^ r, true; };
+    } else if (VN_IS(nodep, ShiftL) || VN_IS(nodep, Concat)) {
+        const bool concat = VN_IS(nodep, Concat);
+        const uint64_t shift = concat ? VN_AS(nodep, Concat)->rhsp()->width() : 0;
+        op = [&, concat, shift](uint64_t l, uint64_t r, uint64_t& v) {
+            const uint64_t amount = concat ? shift : r;
+            v = (amount < 64 ? l << amount : 0) | (concat ? r : 0);
+            return width <= 64 || l == 0 || amount < 32;
+        };
+    } else if (VN_IS(nodep, ShiftR)) {
+        op = [](uint64_t l, uint64_t r, uint64_t& v) { return v = r < 64 ? l >> r : 0, true; };
+    }
+    // Keep the values below 'size', each once
+    const auto done = [&]() {
+        out.erase(std::remove_if(out.begin(), out.end(),
+                                 [&](uint64_t v) { return size && v >= size; }),
+                  out.end());
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return true;
+    };
+    // Bits 'lsb' and up of 'fromp': of a concatenation, of the operand they are in
+    const auto high = [&](const AstNodeExpr* fromp, uint64_t lsb) {
+        while (const AstConcat* const catp = VN_CAST(fromp, Concat)) {
+            if (lsb < static_cast<uint64_t>(catp->rhsp()->width())) break;
+            lsb -= catp->rhsp()->width();
+            fromp = catp->lhsp();
+        }
+        if (lsb >= 64 || !values(fromp, 0, out)) return false;
+        for (uint64_t& v : out) v = fit(v >> lsb);
+        return done();
+    };
+    const AstConst* const shiftp
+        = VN_IS(nodep, ShiftR) ? VN_CAST(VN_AS(nodep, ShiftR)->rhsp(), Const) : nullptr;
+    std::vector<uint64_t> lhs, rhs;
+    if (shiftp && high(VN_AS(nodep, ShiftR)->lhsp(), shiftp->toUQuad())) {
+        return true;
+    } else if (const AstConst* const constp = VN_CAST(nodep, Const)) {
+        if (constp->num().mostSetBitP1() > 62) return false;
+        out = {constp->num().toUQuad()};
+        return done();
+    } else if (const AstSel* const selp = VN_CAST(nodep, Sel)) {
+        // A constant part select, e.g. truncating an index
+        const AstConst* const lsbp = VN_CAST(selp->lsbp(), Const);
+        if (lsbp && high(selp->fromp(), lsbp->toUQuad())) return true;
+    } else if (const AstNodeBiop* const biopp = VN_CAST(nodep, NodeBiop)) {
+        if (op && values(biopp->lhsp(), 0, lhs) && values(biopp->rhsp(), 0, rhs) && lhs.size() * rhs.size() <= maxValues) {
+            bool ok = true;
+            for (const uint64_t l : lhs) {
+                for (const uint64_t r : rhs) {
+                    uint64_t v;
+                    ok = ok && (width <= 64 || (small(l) && small(r))) && op(l, r, v);
+                    if (ok) out.push_back(fit(v));
+                }
+            }
+            if (ok) return done();
+        }
+    } else if (const AstCond* const condp = VN_CAST(nodep, Cond)) {
+        if (values(condp->thenp(), size, out) && values(condp->elsep(), size, rhs)) {
+            out.insert(out.end(), rhs.begin(), rhs.end());
+            return done();
+        }
+    } else if (const AstNodeUniop* const uniopp = VN_CAST(nodep, NodeUniop)) {
+        const int from = uniopp->lhsp()->width();
+        if ((VN_IS(nodep, Extend) || (VN_IS(nodep, ExtendS) && width <= 64 && from < 64))
+            && values(uniopp->lhsp(), 0, out)) {
+            // Sign-extend negative values
+            if (VN_IS(nodep, ExtendS)) {
+                for (uint64_t& v : out) v = fit(v >> (from - 1) ? v | ~uint64_t{0} << from : v);
+            }
+            return done();
+        }
+    }
+    // Anything else: every value of its width, if that is few
+    out.clear();
+    if (width > 12) return false;
+    for (uint64_t v = 0; v < (uint64_t{1} << width) && (!size || v < size); ++v) out.push_back(v);
+    return true;
+}
+
+// The indices below 'size' that 'indexp' can take: all of them if it does not know
+static std::vector<uint64_t> indices(const AstNodeExpr* indexp, uint64_t size)
+{
+    std::vector<uint64_t> result;
+    if (values(indexp, size, result)) return result;
+    result.clear();
+    for (uint64_t i = 0; i < size; ++i) result.push_back(i);
+    return result;
+}
+
+// The first flip-flop, among its variable's, of each element 'nodep' can write, or false
+// if it does not know which elements
+static bool firstFlops(const AstNodeExpr* nodep, std::vector<uint64_t>& out)
+{
+    if (VN_IS(nodep, VarRef)) {
+        out = {0};
+        return true;
+    }
+    if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+        const AstUnpackArrayDType* const adtypep
+            = VN_CAST(selp->fromp()->dtypep()->skipRefp(), UnpackArrayDType);
+        std::vector<uint64_t> bases;
+        if (!adtypep || !firstFlops(selp->fromp(), bases)) return false;
+        const int elemFlops = flopCount(adtypep->subDTypep());
+        for (const uint64_t base : bases) {
+            for (const uint64_t i : indices(selp->bitp(), adtypep->elementsConst()))
+                out.push_back(base + i * elemFlops);
+        }
+        return true;
+    }
+    if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+        const AstNodeUOrStructDType* const sdtypep
+            = VN_CAST(selp->fromp()->dtypep()->skipRefp(), NodeUOrStructDType);
+        if (!sdtypep || sdtypep->packed() || !firstFlops(selp->fromp(), out)) return false;
+        int offset = 0;
+        for (AstMemberDType* itemp = sdtypep->membersp(); itemp && itemp->name() != selp->name();
+             itemp = VN_AS(itemp->nextp(), MemberDType))
+            offset += flopCount(itemp->dtypep());
+        for (uint64_t& base : out) base += offset;
+        return true;
+    }
+    return false;
+}
+
+// Name of the signal 'assignp' writes as the module containing it sees it, relative to
+// the module of 'vscp', or "" if that is vscp's variable
+static std::string writtenName(const AstNodeAssign* assignp, const AstVarScope* vscp)
+{
+    const AstVarRef* refp = nullptr;
+    assignp->lhsp()->foreach([&](const AstVarRef* nodep) {
+        if (!refp && nodep->varScopep() == vscp && nodep->access().isWriteOrRW()) refp = nodep;
+    });
+    return refp ? refp->resiliatorName() : "";
+}
+
+static std::string rtlPrettyPath(const std::string& name);
+
+// RTL name of scope 'scopep' with a trailing ".", "" for the top scope
+static std::string rtlScopePrefix(const AstScope* scopep)
+{
+    // Scope names start "TOP."
+    if (scopep->isTop()) return "";
+    return rtlPrettyPath(scopep->name().substr(scopep->name().find('.') + 1)) + ".";
+}
+
+void Resiliator::recordWrite(const AstNodeAssign* assignp, AstVarScope* vscp)
+{
+    // The flip-flops written: those of each element the target can be, or of a part
+    // select at each position its index can take
+    std::vector<bool> flops;
+    const AstSel* const selp = VN_CAST(assignp->lhsp(), Sel);
+    const AstNodeExpr* const elemp = selp ? selp->fromp() : assignp->lhsp();
+    std::vector<uint64_t> bases;
+    if (firstFlops(elemp, bases)) {
+        flops.resize(flopCount(vscp->varp()->dtypep()));
+        const int elemFlops = flopCount(elemp->dtypep());
+        const int width = selp ? selp->widthConst() : elemFlops;
+        for (const uint64_t base : bases) {
+            const std::vector<uint64_t> lsbs
+                = selp ? indices(selp->lsbp(), elemFlops) : std::vector<uint64_t>{0};
+            for (const uint64_t lsb : lsbs) {
+                for (uint64_t bit = lsb; bit < lsb + width && bit < elemFlops; ++bit)
+                    flops.at(base + bit) = true;
+            }
+        }
+        if (std::find(flops.begin(), flops.end(), false) == flops.end()) flops.clear();
+    }
+    vscp->varp()->addResiliatorWrite(flops, writtenName(assignp, vscp));
+}
+
+bool Resiliator::selected(const AstNodeAssign* assignp, const AstVarScope* vscp)
+{
+    // Already selected: a selected register was merged into it, or selected in another
+    // instance of a module that is not inlined (selection is per variable)
+    if (vscp->varp()->isResiliatorTarget()) return true;
+    const std::string& prefix = v3Global.opt.resiliator();
+    if (prefix.empty()) return false;
+    // Either the variable Verilator keeps, or the register as the table names it
+    std::string name = writtenName(assignp, vscp);
+    if (name.empty()) name = vscp->varp()->resiliatorRtlName();
+    for (const std::string& path :
+         {vscp->prettyName(), rtlScopePrefix(vscp->scopep()) + rtlPrettyPath(name)}) {
+        if (path.compare(0, prefix.length(), prefix) == 0) return true;
+    }
+    return false;
+}
+
+void Resiliator::merged(AstVarScope* fromp, const AstNode* logicp, AstVarScope* top)
+{
+    bool isRegister = false;
+    bool isSelected = false;
+    logicp->foreach([&](const AstAssignDly* assignp) {
+        if (!assignp->lhsp()->exists([&](const AstVarRef* refp) {
+                return refp->varScopep() == fromp && refp->access().isWriteOrRW();
+            }))
+            return;
+        recordWrite(assignp, fromp);
+        isRegister = true;
+        isSelected = isSelected || selected(assignp, fromp);
+    });
+    if (!isRegister) return;
+    // flopNames includes the registers merged into fromp before
+    top->varp()->addResiliatorMerged(top->scopep(), flopNames(fromp->varp(), fromp->scopep()));
+    // The survivor holds the dropped register, so select it if that was
+    if (isSelected) top->varp()->isResiliatorTarget(true);
 }
 
 AstNodeBiop* Resiliator::isIndexing(AstNode* nodep)
@@ -400,6 +666,17 @@ static int rtlIndex(const VNumRange& range, int pos)
     return range.ascending() ? range.right() - pos : range.right() + pos;
 }
 
+// The SystemVerilog spelling of identifier 'pretty': escaped with "\" and a trailing
+// space unless it is a simple identifier
+static std::string rtlIdentifier(const std::string& pretty)
+{
+    bool simple = !pretty.empty() && !isdigit(pretty[0]) && pretty[0] != '$';
+    for (const char c : pretty) {
+        if (!isalnum(c) && c != '_' && c != '$') simple = false;
+    }
+    return simple ? pretty : "\\" + pretty + " ";
+}
+
 // Name, relative to a variable of packed type `dtypep`, of the bit `bit` places
 // above its LSB: "[5]" for logic [11:4], "[2][7]" for logic [3:0][7:0],
 // ".kind[0]" for a packed struct, "" for a scalar.
@@ -417,7 +694,7 @@ std::string Resiliator::rtlBitSuffix(AstNodeDType* dtypep, int bit)
         for (const AstMemberDType* itemp = sdtypep->membersp(); itemp;
              itemp = VN_AS(itemp->nextp(), MemberDType)) {
             if (bit >= itemp->lsb() && bit < itemp->lsb() + itemp->width())
-                return "." + itemp->prettyName()
+                return "." + rtlIdentifier(itemp->prettyName())
                        + rtlBitSuffix(itemp->subDTypep(), bit - itemp->lsb());
         }
     }
@@ -429,47 +706,111 @@ std::string Resiliator::rtlBitSuffix(AstNodeDType* dtypep, int bit)
     return "[" + cvtToStr(bit) + "]";
 }
 
-void Resiliator::emitFlopName(const std::string& scopeName, const AstVar* varp,
-                              const std::string& elemName, AstNodeDType* dtypep, int bit,
-                              FlopOfps& ofps)
+// The SystemVerilog spelling of the hierarchical name 'name', given encoded with "." or
+// "__DOT__" between levels: escaped identifiers get "\" and a trailing space, so a dot
+// inside one is not taken for a level
+static std::string rtlPrettyPath(const std::string& name)
 {
-    const std::string name = scopeName + AstNode::prettyName(varp->resiliatorName(bit))
-                             + elemName + rtlBitSuffix(dtypep, bit);
+    std::string result;
+    std::string::size_type pos = 0;
+    while (pos <= name.size()) {
+        std::string::size_type end = std::min(name.find('.', pos), name.find("__DOT__", pos));
+        if (end == std::string::npos) end = name.size();
+        std::string part = name.substr(pos, end - pos);
+        pos = end + (name.compare(end, 7, "__DOT__") == 0 ? 7 : 1);
+        if (part.empty()) continue;
+        // Generate and array indices, e.g. gen__BRA__0__KET__
+        std::string index;
+        const std::string::size_type bra = part.find("__BRA__");
+        if (bra != std::string::npos) {
+            index = AstNode::prettyName(part.substr(bra));
+            part.resize(bra);
+        }
+        if (!result.empty()) result += ".";
+        result += rtlIdentifier(AstNode::prettyName(part)) + index;
+    }
+    return result;
+}
+
+// Append the RTL names of the flip-flops of 'varp' below 'dtypep', in the order
+// emitFFRecurse emits them
+static void flopNamesRecurse(const AstVar* varp, const std::string& scopeName,
+                             const std::string& elemName, AstNodeDType* dtypep,
+                             std::vector<std::string>& out)
+{
+    dtypep = dtypep->skipRefp();
+    const AstBasicDType* const basicp = dtypep->basicp();
+    if (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
+        for (int i = 0; i < adtypep->elementsConst(); ++i) {
+            flopNamesRecurse(varp, scopeName, elemName + "[" + cvtToStr(adtypep->lo() + i) + "]",
+                             adtypep->subDTypep(), out);
+        }
+    } else if (VN_IS(dtypep, NodeUOrStructDType)
+               && !VN_AS(dtypep, NodeUOrStructDType)->packed()) {
+        const auto* const sdtypep = VN_AS(dtypep, NodeUOrStructDType);
+        for (const AstMemberDType* itemp = sdtypep->membersp(); itemp;
+             itemp = VN_AS(itemp->nextp(), MemberDType)) {
+            flopNamesRecurse(varp, scopeName, elemName + "." + rtlIdentifier(itemp->prettyName()),
+                             itemp->dtypep(), out);
+        }
+    } else if (basicp && !isNotFlops(basicp)) {
+        const std::vector<std::string>& split = varp->resiliatorSplitSuffixes();
+        for (int bit = 0; bit < dtypep->widthMin(); ++bit) {
+            std::string name;
+            for (const std::string& signal : varp->resiliatorNames(out.size())) {
+                if (!name.empty()) name += " = ";
+                name += scopeName + rtlPrettyPath(signal) + elemName
+                        + (split.empty() ? Resiliator::rtlBitSuffix(dtypep, bit) : split.at(bit));
+            }
+            out.push_back(name);
+        }
+    }
+}
+
+std::vector<std::string> Resiliator::flopNames(const AstVar* varp, const AstScope* scopep)
+{
+    // Hierarchical names as in resiliator_names.cpp, but each bit is named after the
+    // signal that the module writing it assigns
+    std::vector<std::string> names;
+    flopNamesRecurse(varp, rtlScopePrefix(scopep), "", varp->dtypep(), names);
+    // Registers V3Gate merged into this one hold the same bits
+    for (const std::vector<std::string>& mergedNames : varp->resiliatorMerged(scopep)) {
+        if (mergedNames.size() != names.size()) continue;
+        for (size_t i = 0; i < names.size(); ++i) names[i] += " = " + mergedNames[i];
+    }
+    return names;
+}
+
+// Write the next flip-flop's name to resiliator_flop_names.cpp
+static void emitFlopName(const std::vector<std::string>& names, size_t& nameIdx,
+                         Resiliator::FlopOfps& ofps)
+{
+    UASSERT(nameIdx < names.size(), "Flip-flop names out of step");
     ofps.names->puts("R\"(");
-    ofps.names->putsNoTracking(protectRawStr(name));
+    ofps.names->putsNoTracking(Resiliator::protectRawStr(names[nameIdx++]));
     ofps.names->puts(")\",\n");
 }
 
 void Resiliator::emitFFRecurse(
-    const AstVar* varp, const std::string& curStr, const std::string& scopeName,
-    const std::string& elemName, AstNodeDType* dtypep, int& numFlops, FlopOfps& ofps)
+    const AstVar* varp, const std::string& curStr, AstNodeDType* dtypep, int& numFlops,
+    FlopOfps& ofps, const std::vector<std::string>& names, size_t& nameIdx)
 {
     dtypep = dtypep->skipRefp();
     AstBasicDType* const basicp = dtypep->basicp();
     if (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
         // Verilator stores unpacked elements from the low index up
         for (int i = 0; i < adtypep->elementsConst(); ++i) {
-            emitFFRecurse(varp, curStr + "[" + cvtToStr(i) + "]", scopeName,
-                          elemName + "[" + cvtToStr(adtypep->lo() + i) + "]",
-                                       adtypep->subDTypep(), numFlops, ofps);
+            emitFFRecurse(varp, curStr + "[" + cvtToStr(i) + "]", adtypep->subDTypep(),
+                          numFlops, ofps, names, nameIdx);
         }
     } else if (VN_IS(dtypep, NodeUOrStructDType) && !VN_AS(dtypep, NodeUOrStructDType)->packed()) {
         const auto* const sdtypep = VN_AS(dtypep, NodeUOrStructDType);
         for (const AstMemberDType* itemp = sdtypep->membersp(); itemp;
              itemp = VN_AS(itemp->nextp(), MemberDType)) {
-            emitFFRecurse(varp, curStr + "." + itemp->nameProtect(), scopeName,
-                          elemName + "." + itemp->prettyName(),
-                                       itemp->dtypep(), numFlops, ofps);
+            emitFFRecurse(varp, curStr + "." + itemp->nameProtect(), itemp->dtypep(),
+                          numFlops, ofps, names, nameIdx);
         }
-    } else if (basicp &&
-                (basicp->keyword() == VBasicDTypeKwd::STRING ||
-                 basicp->isForkSync() ||
-                 basicp->isProcessRef() ||
-                 basicp->isDelayScheduler() ||
-                 basicp->isTriggerScheduler() ||
-                 basicp->isDynamicTriggerScheduler() ||
-                 basicp->isRandomGenerator() ||
-                 basicp->isStdRandomGenerator())) {
+    } else if (basicp && isNotFlops(basicp)) {
     } else if (basicp) {
         int numBits = dtypep->widthMin();
         if (dtypep->isWide()) {
@@ -480,7 +821,7 @@ void Resiliator::emitFFRecurse(
                 ofps.cpp->puts("FlipFlop(&" + curStr);
                 ofps.cpp->puts("[" + cvtToStr(word) + "]");
                 ofps.cpp->puts("," + cvtToStr(bit) + "),\n");
-                emitFlopName(scopeName, varp, elemName, dtypep, word * 32 + bit, ofps);
+                emitFlopName(names, nameIdx, ofps);
                 if (bit < 31) {
                     ++bit;
                 } else {
@@ -502,7 +843,7 @@ void Resiliator::emitFFRecurse(
                 ofps.cpp->puts("/* " + cvtToStr(numFlops + i) + " */ ");
                 ofps.cpp->puts("FlipFlop(&" + curStr);
                 ofps.cpp->puts("," + cvtToStr(i) + "),\n");
-                emitFlopName(scopeName, varp, elemName, dtypep, i, ofps);
+                emitFlopName(names, nameIdx, ofps);
             }
             ofps.map->puts("g_log_map[&" + curStr + "] = {");
             ofps.map->puts(cvtToStr(numFlops) + ", " + cvtToStr(numBits) + "};\n");
@@ -602,13 +943,11 @@ std::vector<FlipFlop> get_flops()" + EmitCUtil::symClassName() + " *s);\n");
                 "s->" + VIdProtect::protectIf(scopep->nameDotless(),
                 scopep->protect()) + "." + varp->nameProtect();
 
-            // Hierarchical names as in resiliator_names.cpp, but each bit is named
-            // after the signal that the module writing it assigns
-            std::string scopeName;
-            if (scopep->prettyName() != "TOP") scopeName = scopep->prettyName() + ".";
-
-            emitFFRecurse(varp, varNameProtect, scopeName, "", varp->dtypep(), numFlops,
-                          ofps);
+            const std::vector<std::string> names = flopNames(varp, scopep);
+            size_t nameIdx = 0;
+            emitFFRecurse(varp, varNameProtect, varp->dtypep(), numFlops, ofps, names,
+                          nameIdx);
+            UASSERT_OBJ(nameIdx == names.size(), varp, "Flip-flop names out of step");
         });
     });
 

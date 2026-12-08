@@ -378,6 +378,9 @@ class TaskVisitor final : public VNVisitor {
 
     // STATE - across all visitors
     DpiCFuncs m_dpiNames;  // Map of all created DPI functions
+    // Resiliator: for each ref argument of a task being inlined, the name of the signal
+    // its actual references
+    std::unordered_map<const AstVar*, string> m_refArgNames;
     VDouble0 m_statInlines;  // Statistic tracking
     VDouble0 m_statHierDpisWithCosts;  // Statistic tracking
 
@@ -423,8 +426,10 @@ class TaskVisitor final : public VNVisitor {
 
     // Replace varrefs with new var pointer
     void relink(AstNode* nodep) {
-        nodep->foreachAndNext([](AstVarRef* refp) {
+        nodep->foreachAndNext([this](AstVarRef* refp) {
             if (refp->varp()->user2p()) {  // It's being converted to an alias.
+                const auto it = m_refArgNames.find(refp->varp());
+                if (it != m_refArgNames.end()) refp->resiliatorName(it->second);
                 AstVarScope* const newvscp = VN_AS(refp->varp()->user2p(), VarScope);
                 refp->varScopep(newvscp);
                 refp->varp(refp->varScopep()->varp());
@@ -525,6 +530,8 @@ class TaskVisitor final : public VNVisitor {
                         AstVarScope* const localVscp = varrefp->varScopep();
                         UASSERT_OBJ(localVscp, varrefp, "Null var scope");
                         portp->user2p(localVscp);
+                        // Resiliator: writes through the argument write the actual's signal
+                        m_refArgNames[portp] = varrefp->resiliatorName();
                     } else {
                         pinp->v3fatalSrc("ref argument should have caused non-inline of function");
                     }

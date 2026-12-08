@@ -328,9 +328,10 @@ class InlineRelinkVisitor final : public VNVisitor {
         // connected expression (always a Const of a VarRef).
         AstNode* const pinExpr = nodep->varp()->user2p();
 
-        // Resiliator: keep the name of a written signal as the module writing it sees
-        // it. The reference moves up into the parent, so the name gains the cell.
-        if (m_resiliator && nodep->access().isWriteOrRW()) {
+        // Resiliator: keep the name of the signal as the module containing the reference
+        // sees it, for when it is written. (A read can become a write through a task's
+        // ref argument.) The reference moves up into the parent, so it gains the cell.
+        if (m_resiliator) {
             if (!nodep->resiliatorName().empty()) {
                 nodep->resiliatorName(m_cellp->name() + "__DOT__" + nodep->resiliatorName());
             } else if (VN_IS(pinExpr, VarRef)) {

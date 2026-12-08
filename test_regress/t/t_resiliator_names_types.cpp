@@ -3,8 +3,8 @@
 // DESCRIPTION: Verilator: Resiliator RTL bit names, checked against the design
 //
 // For every flip-flop: clear all flip-flops, flip only that one, and ask the design
-// (check()) which RTL bit selects are 1. Exactly one must be, and it must equal the
-// flip-flop's entry in g_flop_rtl_names.
+// (check()) which RTL bit selects are 1. They must be exactly the names in the
+// flip-flop's entry in g_flop_rtl_names, which lists merged registers as "a = b".
 //
 // This file ONLY is placed under the Creative Commons Public Domain.
 // SPDX-License-Identifier: CC0-1.0
@@ -13,6 +13,7 @@
 
 #include <verilated.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -34,6 +35,17 @@ bool g_nba_executed = false;
 static std::vector<std::string> s_hits;
 void hit(const char* name) { s_hits.emplace_back(name); }
 
+static std::vector<std::string> splitNames(const std::string& names) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    for (size_t sep; (sep = names.find(" = ", start)) != std::string::npos; start = sep + 3) {
+        out.push_back(names.substr(start, sep - start));
+    }
+    out.push_back(names.substr(start));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 int main(int argc, char** argv) {
     const std::unique_ptr<VerilatedContext> contextp{new VerilatedContext};
     contextp->commandArgs(argc, argv);
@@ -50,6 +62,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     size_t bad = 0;
+    size_t merged = 0;
     for (size_t i = 0; i < flops.size(); ++i) {
         for (FlipFlop& ff : flops) {
             if ((*ff.addr >> ff.bit_index) & 1) ff.flip();
@@ -57,7 +70,10 @@ int main(int argc, char** argv) {
         flops[i].flip();
         s_hits.clear();
         check();
-        if (s_hits.size() != 1 || s_hits[0] != g_flop_rtl_names[i]) {
+        std::sort(s_hits.begin(), s_hits.end());
+        const std::vector<std::string> names = splitNames(g_flop_rtl_names[i]);
+        if (names.size() > 1) ++merged;
+        if (s_hits != names) {
             if (bad++ < 20) {
                 printf("%%Error: flip-flop %zu is named %s, design says:", i,
                        g_flop_rtl_names[i]);
@@ -67,6 +83,7 @@ int main(int argc, char** argv) {
         }
     }
     printf("%zu flip-flops checked, %zu mismatches\n", flops.size(), bad);
+    printf("%zu flip-flops hold several registers\n", merged);
     topp->final();
     return bad != 0;
 }

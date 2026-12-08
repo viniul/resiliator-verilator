@@ -1953,15 +1953,24 @@ class AstVar final : public AstNode {
 private:
     bool m_isNbaTarget = false;
     bool m_isResiliatorTarget = false;
-    // Resiliator: each non-blocking write to this variable: the bits written (width < 0
-    // means all), and the name of the signal written in the module that writes it,
-    // relative to this variable's module ("" if that is this variable)
+    // Resiliator: each non-blocking write to this variable: the flip-flops it can write,
+    // in emission order (empty means all), and the name of the signal written in the
+    // module that writes it, relative to this variable's module ("" if that is this one)
     struct ResiliatorWrite final {
-        int lsb;
-        int width;
+        std::vector<bool> flops;
         string name;
     };
     std::vector<ResiliatorWrite> m_resiliatorWrites;
+    // Resiliator: in each scope, the RTL names, per flip-flop, of each register that
+    // V3Gate merged into this variable
+    std::unordered_map<const AstScope*, std::vector<std::vector<string>>> m_resiliatorMerged;
+    // Resiliator: if V3SplitVar made this from part of a variable, the RTL name of each
+    // bit relative to the original variable, e.g. "[3][0]"
+    std::vector<string> m_resiliatorSplitSuffixes;
+    // Resiliator: the last m_resiliatorTailLen characters of the name were made up by
+    // Verilator (V3SplitVar, the top wrapper); the RTL spells them m_resiliatorTail
+    size_t m_resiliatorTailLen = 0;
+    string m_resiliatorTail;
     
 public:
     AstVar(FileLine* fl, VVarType type, const string& name, VFlagChildDType, AstNodeDType* dtp)
@@ -2093,9 +2102,33 @@ public:
     bool isNbaTarget() const { return m_isNbaTarget; }
     void isResiliatorTarget(bool flag) { m_isResiliatorTarget = flag; }
     bool isResiliatorTarget() const { return m_isResiliatorTarget; }
-    void addResiliatorWrite(int lsb, int width, const string& name);
-    // Name, relative to this variable's module, of the signal whose register holds 'bit'
-    string resiliatorName(int bit) const;
+    void addResiliatorWrite(const std::vector<bool>& flops, const string& name);
+    // Names, relative to this variable's module, of the signals whose registers hold
+    // flip-flop 'flop' of this variable: normally one, more if several writers reach it
+    std::vector<string> resiliatorNames(size_t flop) const;
+    // The variable's name in the RTL, relative to its module
+    string resiliatorRtlName() const;
+    const std::vector<std::vector<string>>& resiliatorMerged(const AstScope* scopep) const;
+    void resiliatorSplitSuffixes(const std::vector<string>& suffixes) {
+        m_resiliatorSplitSuffixes = suffixes;
+    }
+    const std::vector<string>& resiliatorSplitSuffixes() const {
+        return m_resiliatorSplitSuffixes;
+    }
+    // The RTL spells the last 'len' characters of the name 'tail' (encoded)
+    void resiliatorTail(size_t len, const string& tail) {
+        m_resiliatorTailLen = len;
+        m_resiliatorTail = tail;
+    }
+    // This variable was made from 'fromp' by appending to its name, which the RTL
+    // spells 'tail' (encoded, e.g. "__BRA__3__KET__")
+    void resiliatorSplitFrom(const AstVar* fromp, const string& tail) {
+        resiliatorTail(fromp->m_resiliatorTailLen + name().size() - fromp->name().size(),
+                       fromp->m_resiliatorTail + tail);
+    }
+    void addResiliatorMerged(const AstScope* scopep, const std::vector<string>& names) {
+        m_resiliatorMerged[scopep].push_back(names);
+    }
     void gotNansiType(bool flag) { m_gotNansiType = flag; }
     bool gotNansiType() { return m_gotNansiType; }
     void hasStrengthAssignment(bool flag) { m_hasStrengthAssignment = flag; }

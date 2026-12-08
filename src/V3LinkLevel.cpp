@@ -279,6 +279,8 @@ void V3LinkLevel::wrapTopCell(AstNetlist* rootp) {
 
                     AstVar* const varp = oldvarp->cloneTree(false);
                     varp->name(name);
+                    // Resiliator: the RTL names a top-level port in the top module
+                    varp->resiliatorTail(name.size(), cellp->name() + "__DOT__" + oldvarp->name());
                     varp->protect(false);
                     newmodp->addStmtsp(varp);
                     varp->sigPublic(true);  // User needs to be able to get to it...
